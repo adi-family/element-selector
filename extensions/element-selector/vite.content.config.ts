@@ -6,6 +6,8 @@ import { defineConfig } from "vite";
 // pages on demand (chrome.scripting.executeScript), so it stays small and dependency-free; the
 // composer UI lives in the panel iframe instead.
 export default defineConfig({
+  // `TRACE=1 bun run build` keeps the flight recorder in (src/shared/trace.ts).
+  define: { __TRACE__: JSON.stringify(process.env.TRACE === "1") },
   publicDir: false,
   build: {
     outDir: "dist",

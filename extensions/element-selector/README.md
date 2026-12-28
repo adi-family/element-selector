@@ -91,10 +91,17 @@ src/
   shortcut handler all stay outside), a strict Content-Security-Policy does not block it, and
   the design system's components work in it unchanged. It imports `@design-system/ui` from
   source, like the showcase, and takes its theme tokens straight from the library's stylesheet.
-- **Panel and page talk over an extension port**, never `window.postMessage`, which page script
-  could read and forge. The content script accepts only the frame it created (a nonce in the
-  frame's URL). The panel shows nothing until that handshake succeeds, so a page that embeds
-  `panel.html` itself gets an inert note rather than the draft.
+- **Panel and page talk over a port of their own**: a `MessageChannel` the content script makes
+  and hands to the frame it created. No extension messaging is involved, so the service worker
+  can stop at any time, and it works in browsers built on WebKit, which give an extension page
+  framed in a website no more of the extension API than a content script gets (no
+  `chrome.tabs`, so no extension port between the two).
+- **Neither end listens before the other has proved it is the extension.** The frame sits in a
+  closed shadow root, out of the page's reach, but a page can embed `panel.html` itself and offer
+  it a port. So the content script leaves a record in `chrome.storage.local`, which only the
+  extension can read: its offer carries one key from it, the panel's first message the other.
+  The panel shows nothing until an offer checks out, so a page that embeds it gets an inert note
+  rather than the draft.
 - What the content script draws on the page lives in a closed shadow root, in the top layer.
 - It works on plain-http sites too (an app on a private `.adi` name is one). Those are not
   secure contexts, so the content script avoids the APIs that exist only in one, and Copy falls
@@ -107,6 +114,7 @@ bun run dev            # rebuild on change; reload the extension in chrome://ext
 bun run typecheck
 bun test tests         # the message format and the class heuristics
 bun run build && bun run test:browser
+bun run test:browser:bare    # the same scenarios with the panel held to a content script's API
 ```
 
 `test:browser` drives the built extension in a real Chrome: it loads `dist/`, clicks the real
@@ -115,6 +123,16 @@ and hostile CSS. `CHROME_BIN` picks the browser, `BROWSER_SCREENSHOTS_DIR` saves
 `HEADFUL=1` shows the browser. Headless Chrome has a clipboard of its own, so the suite copies for
 real without touching yours; a visible browser shares yours, so Copy goes to a stand-in there
 unless `REAL_CLIPBOARD=1`.
+
+`test:browser:bare` runs the suite the way a WebKit-based browser runs the extension. Chrome
+cannot be told to withhold part of the extension API from the panel, so a copy of the build gets
+one extra script that makes every function outside a content script's share note the call and
+throw; the suite then checks that the panel never reached for one.
+
+Where there is no inspector to open on the extension, `bun run build:trace` builds it with a
+flight recorder: the content script and the panel leave a line per step of their handshake in
+`chrome.storage.local` under `trace:` keys, which can be read from the browser's profile on disk.
+A normal build compiles all of it away.
 
 `bun run icons` re-renders `public/icons/` from `scripts/icon.svg` and, for the 16-pixel size,
 `scripts/icon-small.svg` (needs `rsvg-convert`). The icon is the ADI mark with a copy glyph in the

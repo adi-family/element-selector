@@ -1,15 +1,49 @@
 import type { ElementRef } from "./types";
 
 /**
- * The panel iframe and the content script of the page it sits on talk over one long-lived
- * extension port (chrome.tabs.connect from the panel). A port, rather than window.postMessage,
- * because page script can both read and forge postMessage traffic on its own window; it cannot
- * touch an extension port.
+ * The panel iframe and the content script of the page it sits on talk over a MessageChannel: the
+ * content script makes one and hands an end to the frame it created (window.postMessage with the
+ * port transferred). Nothing of the extension API is involved, so it works the same in every
+ * browser — WebKit gives an extension page framed in a website no more of that API than a content
+ * script gets, and an extension port between the two cannot be opened there at all.
  *
- * The port's name is this prefix plus a nonce the content script put in the iframe's URL hash,
- * so the content script accepts exactly the frame it created.
+ * The page cannot touch any of it. The frame sits in a closed shadow root, so page script has no
+ * window to post to; the port's traffic is visible only to its two ends. What a page can do is
+ * embed panel.html itself and hand it a port of its own, so each end proves it is the extension
+ * before the other listens: the content script leaves a record in chrome.storage.local, which
+ * only the extension can read, and
+ *  - its offer carries the record's `page` key — the panel takes a port only with that;
+ *  - the panel's first message on the port carries the record's `panel` key — the content script
+ *    takes nothing from the port before that.
  */
-export const PANEL_PORT_PREFIX = "adi-element-selector:";
+
+/** The `type` of the window message that carries the port to the panel's frame. */
+export const LINK_OFFER = "adi-element-selector:offer";
+
+/** The key in chrome.storage.local that holds every live selector's record, by its nonce. */
+export const LINK_RECORDS_KEY = "links";
+
+/** What the content script leaves in storage for the frame it created (see above). */
+export interface LinkRecord {
+  page: string;
+  panel: string;
+  /** When it was written; old records are dropped by the next selector that starts. */
+  at: number;
+}
+
+export type LinkRecords = Record<string, LinkRecord>;
+
+/** The window message the content script posts to the panel's frame, a port transferred with it. */
+export interface LinkOffer {
+  type: typeof LINK_OFFER;
+  key: string;
+}
+
+/** The panel's first message on a port it took. */
+export interface LinkHello {
+  type: "hello";
+  key: string;
+}
 
 /** The custom tag of the content script's host element. Never registered as a custom element. */
 export const HOST_TAG = "adi-element-selector";

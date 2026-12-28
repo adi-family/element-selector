@@ -6,10 +6,14 @@
  * Optional: CHROME_BIN=/path/to/chrome   BROWSER_SCREENSHOTS_DIR=/tmp   EXTENSION_DIR=/unzipped/release
  *           HEADFUL=1  — watch it run. A visible browser shares your clipboard, so Copy goes to
  *                        a stand-in then; add REAL_CLIPBOARD=1 to use (and replace) the real one.
+ *           PANEL_API=content-script — hold the panel to the part of the extension API a content
+ *                        script gets, which is all a browser built on WebKit gives a framed
+ *                        extension page (bun run test:browser:bare).
  */
 import assert from "node:assert/strict";
-import { writeFile } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { launch, pause, serveFixtures, until } from "./harness.mjs";
@@ -17,7 +21,41 @@ import { launch, pause, serveFixtures, until } from "./harness.mjs";
 const here = dirname(fileURLToPath(import.meta.url));
 const site = await serveFixtures(resolve(here, "fixtures"));
 // EXTENSION_DIR points the suite at another copy of the build — an unzipped release, say.
-const browser = await launch({ extensionDir: process.env.EXTENSION_DIR ?? resolve(here, "../dist") });
+const builtDir = process.env.EXTENSION_DIR ?? resolve(here, "../dist");
+
+/**
+ * WebKit gives an extension page framed in a website no more of the extension API than a content
+ * script gets, and ends the page's process at the first call to anything else. Chrome cannot be
+ * told to behave so, but a copy of the build can: one script, loaded ahead of the panel's own,
+ * makes every function outside that part of the API note the call and throw. Everything else is
+ * the build as it ships, and the suite ends by checking that nothing was noted.
+ */
+const BARE = process.env.PANEL_API === "content-script";
+async function withBarePanel(built) {
+  const copy = await mkdtemp(join(tmpdir(), "adi-element-selector-bare-"));
+  await cp(built, copy, { recursive: true });
+  await writeFile(join(copy, "bare-panel-api.js"), `const given = new Set(["runtime", "storage", "i18n", "extension", "dom", "permissions"]);
+window.refusedCalls = [];
+for (const space of Object.keys(chrome)) {
+  const api = chrome[space];
+  if (given.has(space) || !api || typeof api !== "object") continue;
+  for (const member of Object.keys(api)) {
+    if (typeof api[member] !== "function") continue;
+    api[member] = () => {
+      window.refusedCalls.push(space + "." + member);
+      throw new Error("chrome." + space + "." + member + " is not given to a framed extension page");
+    };
+  }
+}
+window.refusedSpaces = Object.keys(chrome).filter((space) => !given.has(space) && chrome[space] && typeof chrome[space] === "object");
+`);
+  const html = await readFile(join(copy, "panel.html"), "utf8");
+  assert.ok(html.includes("<head>"), "panel.html has a head to put the script in");
+  await writeFile(join(copy, "panel.html"), html.replace("<head>", '<head><script src="/bare-panel-api.js"></script>'));
+  return copy;
+}
+const extensionDir = BARE ? await withBarePanel(builtDir) : builtDir;
+const browser = await launch({ extensionDir });
 const checks = [];
 
 const HOST = "adi-element-selector";
@@ -457,6 +495,26 @@ try {
     await screenshot("dragged");
   });
 
+  await check("The panel and the page need neither the background worker nor the tabs API", async () => {
+    // The two talk over a port of their own. The browser stops the worker whenever it likes, and
+    // a browser built on WebKit gives the panel's frame no tabs API to call.
+    await startPick();
+    const ours = (target) => target.url.startsWith(`chrome-extension://${browser.extensionId}/`);
+    const worker = (await browser.targets("service_worker")).find(ours);
+    if (worker) {
+      await browser.send("Target.closeTarget", { targetId: worker.targetId });
+      await until(async () => !(await browser.targets("service_worker")).some((target) => target.targetId === worker.targetId), "the worker to stop");
+    }
+    assert.equal((await overlay()).picking, true, "the pick is still on");
+    await key("Escape");
+    await until(async () => !(await overlay()).picking, "Escape to reach the page");
+    await until(async () => (await pickButton()) === `Select element${process.platform === "darwin" ? "⌘E" : "Ctrl+E"}`, "the page's answer to reach the panel");
+    if (BARE) {
+      assert.ok((await inPanel("window.refusedSpaces")).includes("tabs"), "the tabs API was taken from the panel");
+      assert.deepEqual(await inPanel("window.refusedCalls"), [], "and the panel never reached for anything it was not given");
+    }
+  });
+
   await check("The toolbar button hides the selector and brings it back as it was", async () => {
     const draft = await editorText();
     await browser.clickAction(pageTarget.targetId);
@@ -571,7 +629,7 @@ try {
 
   // The frame-src note Chrome logs for the page's own blocked frames is not ours to answer for.
   assert.deepEqual(browser.errors, [], "browser exceptions and console errors");
-  console.log(`\n${checks.length} element-selector browser scenarios passed; no exceptions or console errors.`);
+  console.log(`\n${checks.length} element-selector browser scenarios passed${BARE ? " with the panel held to a content script's API" : ""}; no exceptions or console errors.`);
 } catch (error) {
   console.error(`Browser check failed after ${checks.length} completed scenarios.`);
   console.error(browser.errors.length ? `Collected browser errors:\n${browser.errors.join("\n\n")}` : "No browser errors were collected.");
@@ -580,4 +638,5 @@ try {
 } finally {
   await browser.close();
   await site.close();
+  if (BARE) await rm(extensionDir, { recursive: true, force: true });
 }

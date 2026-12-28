@@ -1,4 +1,5 @@
 import { HOST_TAG } from "../shared/protocol";
+import { trace } from "../shared/trace";
 import { createSelector, type Selector } from "./app";
 
 /**
@@ -26,6 +27,7 @@ function run(): void {
   } catch (error) {
     // Documents that are not HTML (a bare SVG or XML file) cannot host the selector.
     console.warn("ADI Element Selector could not start on this document.", error);
+    trace("content", `could not start: ${String(error)}`);
   }
 }
 

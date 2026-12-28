@@ -118,7 +118,7 @@ import { AppLayout } from "@design-system/ui/app-layout";
 import { ScrollSidebar } from "@design-system/ui/scroll-sidebar";
 import { ChatThread, ChatMessage } from "@design-system/ui/chat";
 import { ChatComposer } from "@design-system/ui/chat-composer";
-import { ChatToolCall, ChatToolOutput, ChatToolDiff } from "@design-system/ui/chat-tool-call";
+import { ChatToolCall, ChatToolOutput, ChatToolCode, ChatToolDiff } from "@design-system/ui/chat-tool-call";
 import { Button } from "@design-system/ui/standalone";  // self-contained, styles included
 ```
 
@@ -599,6 +599,11 @@ change still navigates to its latest edge. The scrollable log
 is keyboard focusable; native props and `ref` target the outer wrapper. `label` names the log,
 and `scrollToLatestLabel` customizes its jump button.
 
+To keep messages at a reading width inside a wide pane, size the column with `contentClassName`
+(for example `contentClassName="mx-auto w-full max-w-4xl"`) rather than narrowing the thread with
+`className`. The scroll area then spans the pane, so a wheel turn in the margins beside the
+messages scrolls the conversation, and the jump button stays at the column's edge.
+
 `ChatMessage` requires `from="user" | "assistant" | "system"`. Compose an optional avatar,
 speaker/time metadata, content, and actions using the corresponding primitives. Always show
 the speaker in `ChatMessageMeta` or provide an accessible name. Content accepts React nodes;
@@ -677,6 +682,11 @@ an `Error` label. Individual failed tools retain their red title and icon.
     { type: "addition", content: "const tools = true;", newLineNumber: 8 },
   ]} />
 </ChatToolCall>
+
+<ChatToolCall title="PyCode" kind="code" status="completed">
+  <ChatToolCode language="py">{'rows = sh("git ls-files").lines\nlen(rows)'}</ChatToolCode>
+  <ChatToolOutput label="Python output">{"412"}</ChatToolOutput>
+</ChatToolCall>
 ```
 
 Children appear in a keyboard accessible disclosure. Rows start collapsed unless `defaultOpen`
@@ -684,6 +694,11 @@ is set; use `open` and `onOpenChange` for controlled disclosure state. Status up
 the reader's expanded/collapsed choice. Optional `description` and `meta` appear with the
 expanded details, for a working directory, exit code, duration, or file count. Without details,
 the component is a plain status row.
+
+`ChatToolCode` shows the program a tool was given to run — a Python cell, a script — highlighted
+by `language` (the same scanners `CodeEditor` uses) in a bounded, scrollable, read-only region.
+Use `kind="code"` for such a call, and put the code above its output: the code sits on the plain
+surface and the output on the muted one, which is what tells what was asked from what came back.
 
 `ChatToolOutput` preserves plain command output in a bounded, scrollable region. `ChatToolDiff`
 accepts a file path and explicit context/addition/deletion lines with optional old/new line
@@ -727,6 +742,14 @@ above its composer until the server marks their turns as sent, then shows the or
 Pass `onCancel` to put a Cancel button beside the row (outside the expandable summary) and
 `cancelling` while the request is in flight. The row is wrapped in a `chat-queued-row` element
 that receives `className`; every other prop still reaches the `details` element.
+
+`ChatQueue` groups the queued rows. Give it `count` (the number of waiting messages) and the
+rows as children: it renders nothing at zero, is a labelled group (“Queued messages”), and from
+two messages up shows the caption “N messages will be sent together”, because the app hands a
+finished agent everything that waited as one batch. `caption` replaces that text, and
+`caption={null}` removes it. `className` and other props reach the group element. The live
+Interface shows the caption only when the conversation’s server reports `caps.batches`, so a
+machine that still asks one queued message per turn is not said to batch.
 
 The live Interface cancels regular and ASAP queued messages through the app’s
 `POST /api/agents/run/unqueue`. That endpoint addresses the queue by position, so the client
@@ -778,7 +801,7 @@ word carries the meaning.
 undo, paste and the input method stay the browser's own. It numbers its lines, shows the caret
 position, never wraps a line, and can be dragged taller. Tab indents (a caret, or every line of a
 selection), Shift+Tab outdents, Enter keeps the indentation, and Escape then Tab leaves the
-editor, so the keyboard is never trapped. `language` is `"sh"`, `"ts"`, `"json"` or `"plain"` and
+editor, so the keyboard is never trapped. `language` is `"sh"`, `"ts"`, `"json"`, `"py"` or `"plain"` and
 may change while the editor stays mounted. The highlighter (`highlightCode`) is a small
 hand-written scanner per language: total on any input, and its runs always reproduce the source,
 which is what keeps the paint under the caret.

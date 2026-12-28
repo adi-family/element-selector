@@ -34,6 +34,8 @@ function extensionManifest(): Plugin {
 }
 
 export default defineConfig({
+  // `TRACE=1 bun run build` keeps the flight recorder in (src/shared/trace.ts).
+  define: { __TRACE__: JSON.stringify(process.env.TRACE === "1") },
   // Relative asset URLs: the panel is served from chrome-extension://<id>/, never from "/".
   base: "./",
   plugins: [react(), tailwindcss(), extensionManifest()],

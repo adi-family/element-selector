@@ -1,13 +1,19 @@
 import {
   HOST_TAG,
-  PANEL_PORT_PREFIX,
+  LINK_OFFER,
+  LINK_RECORDS_KEY,
   PICK_KEYS,
+  type LinkHello,
+  type LinkOffer,
+  type LinkRecord,
+  type LinkRecords,
   type PageToPanel,
   type PanelToPage,
   type PickKey,
   type RefTarget,
 } from "../shared/protocol";
 import { randomId } from "../shared/random";
+import { trace } from "../shared/trace";
 import type { ElementRef } from "../shared/types";
 import { describe, labelFor } from "./describe";
 import { parentAcrossShadow, resolveSelector, shadowRootOf } from "./selector";
@@ -23,6 +29,15 @@ export interface Selector {
 const MARGIN = 16;
 const MIN_HEIGHT = 120;
 const INITIAL_HEIGHT = 190;
+/**
+ * The panel's frame is offered its port when it has loaded, and again every OFFER_EVERY ms until it
+ * answers: a panel still starting up, or one whose first read of storage came back empty, takes a
+ * later offer. Longer in all than the panel waits before it calls itself detached.
+ */
+const OFFER_EVERY = 400;
+const OFFER_TIMES = 15;
+/** Records of selectors older than this are dropped from storage; their pages are long gone. */
+const RECORD_LIFETIME = 24 * 60 * 60 * 1000;
 const TAG_HEIGHT = 20;
 
 function clamp(value: number, low: number, high: number): number {
@@ -46,6 +61,7 @@ function buildHint(): HTMLDivElement {
 }
 
 export function createSelector(): Selector {
+  trace("content", `selector starting on ${location.origin}`);
   const nonce = randomId();
   const host = document.createElement(HOST_TAG);
   // Closed: page script (and session recorders walking open roots) cannot reach inside.
@@ -74,7 +90,14 @@ export function createSelector(): Selector {
   frame.append(iframe, grip);
   shadow.append(layer, box, tag, hint, frame);
 
-  let port: chrome.runtime.Port | null = null;
+  /** The port the panel has answered on. */
+  let port: MessagePort | null = null;
+  /** The newest port offered to the frame and not answered yet; an older offer is closed. */
+  let offered: MessagePort | null = null;
+  let offersLeft = 0;
+  let offerTimer: ReturnType<typeof setTimeout> | undefined;
+  /** What each end shows the other before it is listened to (see protocol.ts). */
+  const keys = { page: randomId(), panel: randomId() };
   let visible = false;
   const position = { right: MARGIN, bottom: MARGIN };
   let height = INITIAL_HEIGHT;
@@ -429,22 +452,85 @@ export function createSelector(): Selector {
     }
   }
 
-  chrome.runtime.onConnect.addListener((incoming) => {
-    // Only the frame created above knows the nonce. Anything else — the page embedding its own
-    // copy of the panel, say — is turned away.
-    if (incoming.sender?.id !== chrome.runtime.id || incoming.name !== PANEL_PORT_PREFIX + nonce) {
-      incoming.disconnect();
-      return;
+  // ── Link to the panel ──────────────────────────────────────────────────────────────────────
+
+  const alive = () => {
+    try {
+      return Boolean(chrome.runtime?.id);
+    } catch {
+      return false;
     }
-    port?.disconnect();
-    port = incoming;
-    incoming.onMessage.addListener(onPanelMessage);
-    incoming.onDisconnect.addListener(() => {
-      if (port !== incoming) return;
+  };
+
+  /**
+   * The record the panel checks an offer against, left where only the extension can read. All
+   * selectors share one storage key; the stale ones are dropped on the way.
+   */
+  const recorded = (async () => {
+    const items = await chrome.storage.local.get(LINK_RECORDS_KEY);
+    const now = Date.now();
+    const records: LinkRecords = {};
+    for (const [id, record] of Object.entries((items[LINK_RECORDS_KEY] ?? {}) as LinkRecords)) {
+      if (typeof record?.at === "number" && now - record.at < RECORD_LIFETIME) records[id] = record;
+    }
+    records[nonce] = { ...keys, at: now } satisfies LinkRecord;
+    await chrome.storage.local.set({ [LINK_RECORDS_KEY]: records });
+  })().then(
+    () => (trace("content", "record stored"), true),
+    (error) => (trace("content", `record not stored: ${String(error)}`), false),
+  );
+
+  /** Hands the frame a new port, closing the one it has not answered on. */
+  function offer(): void {
+    clearTimeout(offerTimer);
+    offered?.close();
+    offered = null;
+    // After the extension was reloaded this script is an orphan: the next press of the toolbar
+    // button replaces it, and until then it must not pass for the selector of the new version.
+    const target = iframe.contentWindow;
+    if (!target || !alive()) return;
+    const { port1: mine, port2: theirs } = new MessageChannel();
+    offered = mine;
+    mine.onmessage = (event) => {
+      if (port === mine) {
+        onPanelMessage(event.data as PanelToPage);
+        return;
+      }
+      // Nothing is taken from a port until its other end has shown the key from storage.
+      const hello = event.data as Partial<LinkHello> | null;
+      if (offered !== mine || hello?.type !== "hello" || hello.key !== keys.panel) return;
+      clearTimeout(offerTimer);
+      offered = null;
+      const picking = pick !== null;
+      port?.close();
+      // A panel document that has only just loaded knows nothing of a pick its predecessor started.
       port = null;
-      stopPick();
+      if (picking) stopPick();
+      port = mine;
+      trace("content", "panel answered");
+      if (visible) post({ type: "shown" });
+    };
+    try {
+      // "*": the frame was made here, sits in a closed shadow root no page script can reach to
+      // navigate, and what it receives is of no use without the storage record anyway. The
+      // extension's own origin is not spelt the same in every browser, and a target origin that
+      // does not match drops the message without a word.
+      target.postMessage({ type: LINK_OFFER, key: keys.page } satisfies LinkOffer, "*", [theirs]);
+      trace("content", `offer posted, ${offersLeft} left`);
+    } catch (error) {
+      trace("content", `offer not posted: ${String(error)}`);
+    }
+    if (--offersLeft > 0) offerTimer = setTimeout(offer, OFFER_EVERY);
+  }
+
+  // Every load of the frame is a new panel document with no port: the first, and any after the
+  // page moved the host about and the frame loaded again.
+  iframe.addEventListener("load", () => {
+    trace("content", "frame loaded");
+    offersLeft = OFFER_TIMES;
+    void recorded.then((stored) => {
+      if (stored) offer();
     });
-    if (visible) post({ type: "shown" });
   });
 
   window.addEventListener("scroll", onViewportChange, { capture: true, passive: true });
@@ -454,12 +540,6 @@ export function createSelector(): Selector {
 
   return {
     toggle: () => (visible ? hide() : show()),
-    alive: () => {
-      try {
-        return Boolean(chrome.runtime?.id);
-      } catch {
-        return false;
-      }
-    },
+    alive,
   };
 }
